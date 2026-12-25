@@ -107,6 +107,8 @@ const bundle = {
   // When the full career was last fetched; later refreshes fetch only the
   // last 12 months and merge (see scraper-full.js).
   resultsFullAt: fullData.resultsFullAt || null,
+  // When the rating history was last fetched (see scraper-http.js).
+  historyAt: fullData.historyAt || null,
   generatedAt: new Date().toISOString(),
   player: fullData.player || { name: "Unknown", id: PROFILE_ID },
   singles: {

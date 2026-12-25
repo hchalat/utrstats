@@ -8,7 +8,7 @@ A beautiful, tennis-inspired visualization of your Universal Tennis Rating (UTR)
 
 ## ✨ Features
 
-A year-round stats site with five tabs, singles **and** doubles, and automatic weekly data refresh.
+A year-round stats site with five tabs, singles **and** doubles, and data that refreshes as you view it.
 
 ### 📊 Dashboard
 - **Form strip** - Last 10 results at a glance plus current streak
@@ -34,7 +34,8 @@ A year-round stats site with five tabs, singles **and** doubles, and automatic w
 
 ### ⚡ Architecture
 - **Canonical data bundle** - One per-profile dataset covering all years; all stat windows are computed client-side by a shared engine (`lib/stats.js`) also used by the generator
-- **Auto refresh** - Data older than 7 days is re-scraped on visit; a failed refresh falls back to the previous data
+- **Live refresh** - Opening a profile shows its cached data immediately; if that's more than 15 minutes old, it's refreshed in the background (about 3 UTR API calls) and swapped into the page within seconds. Refreshes are capped per hour across all profiles, and a failed one falls back to the previous data
+- **Head-to-head opponents** - Refreshed when their data is more than 7 days old
 - **Serverless** - AWS Lambda + DynamoDB, Puppeteer scraping
 
 ## 📝 License

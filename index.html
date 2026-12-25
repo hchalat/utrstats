@@ -580,6 +580,7 @@
         tab: "dashboard",
         window: "12mo",
         yirYear: null,
+        refresh: null, // null | "updating" | "failed", shown next to the data's age
         // Head-to-head opponent; `token` discards responses for a superseded pick
         h2h: { id: null, bundle: null, loading: false, error: null, window: null, token: 0 },
     };
@@ -684,7 +685,28 @@
     // ------------------------------------------------------------------
     // Renderers
     // ------------------------------------------------------------------
+    // "just now" / "12 min ago" / "3 hr ago" / a date once it's over a day old.
+    function fmtAge(iso) {
+        const min = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+        if (min < 1) return "just now";
+        if (min < 60) return `${min} min ago`;
+        if (min < 24 * 60) return `${Math.floor(min / 60)} hr ago`;
+        return fmtDate(iso.substring(0, 10));
+    }
+
+    function renderFreshness() {
+        const note = { updating: " · checking UTR for new results…", failed: " · refresh failed, showing previous data" };
+        document.getElementById("data-freshness").textContent = state.bundle?.scrapedAt
+            ? `Updated ${fmtAge(state.bundle.scrapedAt)}${note[state.refresh] || ""}` : "";
+    }
+    setInterval(renderFreshness, 60000);
+
     function renderAll() {
+        renderHeader();
+        renderContent();
+    }
+
+    function renderHeader() {
         if (!state.bundle) return;
         const p = state.bundle.player || {};
         document.getElementById("player-section").style.display = "flex";
@@ -693,12 +715,14 @@
         const utr = state.discipline === "doubles" ? p.doublesUtr : p.singlesUtr;
         document.getElementById("current-utr").textContent =
             (state.discipline === "doubles" ? "D-UTR " : "UTR ") + (utr ? utr.toFixed(2) : "?");
-        document.getElementById("data-freshness").textContent =
-            state.bundle.scrapedAt ? `Data updated ${fmtDate(state.bundle.scrapedAt.substring(0, 10))} · refreshes weekly` : "";
+        renderFreshness();
 
         document.querySelectorAll("#main-tabs .tab-btn").forEach((b) =>
             b.classList.toggle("active", b.dataset.tab === state.tab));
+    }
 
+    function renderContent() {
+        if (!state.bundle) return;
         const content = document.getElementById("tab-content");
         if (state.tab === "h2h") {
             renderH2H(content);
@@ -1535,6 +1559,7 @@
             return;
         }
         state.bundle = data;
+        state.refresh = refreshing ? "updating" : stale ? "failed" : null;
         hideProcessingOverlay();
         document.getElementById("user-generator").style.display = "none";
         renderAll();
@@ -1543,12 +1568,50 @@
             pendingOpponent = null;
             selectOpponent(id);
         }
-        if (stale) {
-            const el = document.getElementById("data-freshness");
-            if (el) el.textContent += " · refresh failed, showing previous data";
-        } else if (refreshing) {
-            const el = document.getElementById("data-freshness");
-            if (el) el.textContent += " · updating now, reload in a couple of minutes for the latest";
+    }
+
+    // While the server refreshes a bundle that's already on screen, check for
+    // the result and swap it in. Usually takes a few seconds; a refresh that
+    // needs the browser scraper can take minutes, so checks slow down.
+    async function followRefresh(profileId) {
+        const deadline = Date.now() + 5 * 60000;
+        for (let i = 0; Date.now() < deadline; i++) {
+            await new Promise((resolve) => setTimeout(resolve, i < 10 ? 2500 : 10000));
+            let result;
+            try {
+                const res = await requestBundle(profileId, { since: state.bundle.scrapedAt });
+                result = res.ok ? await res.json() : null;
+            } catch (e) { /* network blip: check again */ }
+            if (!result?.success) continue;
+            if (result.data?.schemaVersion === 2 && result.data.scrapedAt !== state.bundle.scrapedAt) {
+                applyRefresh(result.data);
+                return;
+            }
+            if (!result.refreshing) {
+                // The refresh ended without new data.
+                state.refresh = "failed";
+                renderFreshness();
+                return;
+            }
+        }
+        state.refresh = null;
+        renderFreshness();
+    }
+
+    // Swap in a refreshed bundle without disturbing the reader: the tab is
+    // only redrawn if something in it changed, and never while they're typing.
+    function applyRefresh(data) {
+        const content = (b) => JSON.stringify([b.player, b.singles, b.doubles]);
+        const changed = content(data) !== content(state.bundle);
+        state.bundle = data;
+        state.refresh = null;
+        renderHeader();
+        const typing = document.getElementById("tab-content").contains(document.activeElement)
+            && document.activeElement.tagName === "INPUT";
+        if (changed && !typing) {
+            const y = window.scrollY;
+            renderContent();
+            window.scrollTo(0, y);
         }
     }
 
@@ -1559,7 +1622,7 @@
                 <h2 style="font-size:2rem; margin-bottom:1rem; color:var(--ball-yellow);">Loading Your Stats</h2>
                 <p id="processing-message" style="font-size:1.25rem; color:var(--text-secondary); margin-bottom:2rem;">
                     Fetching data for profile ${esc(profileId)}...<br>
-                    <span style="font-size:1rem;">First load or weekly refresh can take 1-2 minutes</span>
+                    <span style="font-size:1rem;">The first load of a profile can take 1-2 minutes</span>
                 </p>
             </div>`;
     }
@@ -1584,11 +1647,13 @@
             </div>`;
     }
 
-    async function requestBundle(profileId) {
+    // options: `live` asks for a refresh if the data is more than a few
+    // minutes old; `since` skips the data if it's still that version.
+    async function requestBundle(profileId, options = {}) {
         const response = await fetch(API_URL, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ profileId }),
+            body: JSON.stringify({ profileId, ...options }),
         });
         return response;
     }
@@ -1596,13 +1661,13 @@
     // Resolves with the API result ({ data, stale }) once the bundle is ready.
     // Uncached or stale profiles are scraped on demand, so this polls until
     // the scrape finishes; onProgress receives status HTML along the way.
-    async function fetchBundle(profileId, onProgress) {
+    async function fetchBundle(profileId, onProgress, options = {}) {
         onProgress = onProgress || (() => {});
         const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
         let response = null;
         try {
-            response = await requestBundle(profileId);
+            response = await requestBundle(profileId, options);
         } catch (error) {
             console.error("Error fetching data:", error);
             onProgress("⏳ Working on it...<br><span style='font-size:1rem;'>Checking status...</span>");
@@ -1650,8 +1715,9 @@
         document.getElementById("user-generator").style.display = "none";
         showProcessingOverlay(profileId);
         try {
-            const result = await fetchBundle(profileId, updateProcessingMessage);
+            const result = await fetchBundle(profileId, updateProcessingMessage, { live: true });
             setBundle(result.data, result.stale, result.refreshing);
+            if (result.refreshing && state.bundle) followRefresh(profileId);
         } catch (error) {
             showError(error.message);
         }

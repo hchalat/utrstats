@@ -31,6 +31,11 @@ const {
 const PROFILE_ID = process.argv[2];
 const EXIT_AUTH = 3;
 
+// UTR adds rating-history points about weekly, so a history read this
+// recently is reused instead of fetched again — with refreshes minutes apart
+// that saves a call on nearly every one.
+const HISTORY_MAX_AGE_HOURS = 24;
+
 async function main() {
   const start = Date.now();
   if (!/^\d{4,10}$/.test(PROFILE_ID || "")) {
@@ -66,18 +71,27 @@ async function main() {
   } catch (e) {
     if (e instanceof UtrAuthError) throw e;
     console.log(`⚠️  Profile unavailable (${e.message})`);
+    // Keep the last known name and ratings rather than blanking the header.
+    results.player = readPreviousBundle()?.player || results.player;
   }
   console.log(`Player: ${results.player.name || "Unknown"} (UTR: ${results.player.singlesUtr || "?"})`);
 
   // Rating history. A failed read keeps the previous bundle's history
   // rather than blanking the UTR chart.
-  try {
-    results.singlesHistory = await fetchRatingHistory(client, PROFILE_ID);
-  } catch (e) {
-    if (e instanceof UtrAuthError) throw e;
-    console.log(`⚠️  Rating history unavailable (${e.message})`);
-  }
   const previousHistory = readPreviousBundle()?.singles?.history || [];
+  const previousHistoryAt = readPreviousBundle()?.historyAt || null;
+  const historyAgeHours =
+    (Date.now() - new Date(previousHistoryAt || 0).getTime()) / 3600000;
+  results.historyAt = previousHistoryAt;
+  if (previousHistory.length === 0 || historyAgeHours >= HISTORY_MAX_AGE_HOURS) {
+    try {
+      results.singlesHistory = await fetchRatingHistory(client, PROFILE_ID);
+      if (results.singlesHistory.length > 0) results.historyAt = results.scrapedAt;
+    } catch (e) {
+      if (e instanceof UtrAuthError) throw e;
+      console.log(`⚠️  Rating history unavailable (${e.message})`);
+    }
+  }
   if (results.singlesHistory.length === 0 && previousHistory.length > 0) {
     results.singlesHistory = previousHistory;
     console.log(`   Kept ${previousHistory.length} rating points from the previous bundle`);

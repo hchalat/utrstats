@@ -46,7 +46,7 @@ try {
 
 // Lambda has /tmp for writable files, /var/task for code
 const TMP_DIR = "/tmp";
-const TASK_DIR = "/var/task";
+const TASK_DIR = process.env.LAMBDA_TASK_ROOT || "/var/task";
 const DYNAMODB_TABLE = process.env.DYNAMODB_TABLE || "utr-year-in-review";
 
 // Canonical per-profile bundle slot. The table's composite key is
@@ -55,6 +55,18 @@ const BUNDLE_YEAR = 0;
 // Bundles older than this are re-scraped on request so the site stays
 // current year-round.
 const MAX_DATA_AGE_DAYS = 7;
+// Live refresh: when the page being viewed asks for it (`live: true`), a
+// bundle older than this is refreshed in the background and the page swaps
+// the new data in. Head-to-head opponents don't ask, so they stay on the
+// weekly schedule.
+const LIVE_REFRESH_MINUTES = 15;
+// Every refresh uses the same UTR account, so live refreshes are also capped
+// across all profiles (each is about 3 API calls). Past the cap, visitors
+// just get the cached bundle.
+const MAX_LIVE_REFRESHES_PER_HOUR = 12;
+// Live refreshes go over HTTP with the stored token. Only a bundle at least
+// this old may fall back to the browser scraper, which can log in.
+const LIVE_BROWSER_MIN_AGE_HOURS = 24;
 // A pending record older than this is assumed dead (scrape crashed without
 // marking failure) and may be reclaimed.
 const PENDING_TIMEOUT_MINUTES = 15;
@@ -113,12 +125,72 @@ function unpackBundle(item) {
   return item.data || null;
 }
 
+// True while a background refresh holds the record's lock.
+function isRefreshRunning(item) {
+  const startedAt = new Date(item.refreshStartedAt || 0).getTime();
+  return Date.now() - startedAt < PENDING_TIMEOUT_MINUTES * 60 * 1000;
+}
+
+// Count one live refresh against the hourly cap. False when the cap is
+// reached (or can't be checked: better to skip a refresh than overrun it).
+const LIVE_BUDGET_KEY = { profileId: "_liveBudget", year: BUNDLE_YEAR };
+
+async function takeLiveBudget() {
+  const hour = Math.floor(Date.now() / 3600000);
+  const update = (UpdateExpression, ConditionExpression, values) =>
+    dynamoDocClient.send(
+      new UpdateCommand({
+        TableName: DYNAMODB_TABLE,
+        Key: LIVE_BUDGET_KEY,
+        UpdateExpression,
+        ConditionExpression,
+        ExpressionAttributeNames: { "#h": "hourBucket", "#n": "refreshes" },
+        ExpressionAttributeValues: { ":h": hour, ":one": 1, ...values },
+      }),
+    );
+  try {
+    await update("SET #n = #n + :one", "#h = :h AND #n < :max", {
+      ":max": MAX_LIVE_REFRESHES_PER_HOUR,
+    });
+    return true;
+  } catch (e) {
+    if (e.name !== "ConditionalCheckFailedException") {
+      console.error("Could not check live refresh budget:", e.message);
+      return false;
+    }
+  }
+  try {
+    // First refresh of a new hour.
+    await update("SET #h = :h, #n = :one", "attribute_not_exists(#h) OR #h <> :h", {});
+    return true;
+  } catch (e) {
+    console.log("Live refresh budget used up for this hour");
+    return false;
+  }
+}
+
+// Start a live refresh if it can run within the limits above. Returns
+// whether a refresh is running.
+async function startLiveRefresh(profileId, year, ageMs) {
+  const allowBrowser = ageMs >= LIVE_BROWSER_MIN_AGE_HOURS * 3600000;
+  if (!allowBrowser && !(await getUtrJwt(SCRAPE_JWT_MIN_REMAINING_MS))) {
+    console.log("No valid session token; skipping live refresh");
+    return false;
+  }
+  return startBackgroundRefresh(profileId, year, { live: true, allowBrowser });
+}
+
 // Kick off a stale bundle's refresh as an async self-invocation so the
 // visitor gets the old data immediately. `refreshStartedAt` is a lock: one
 // refresh per profile at a time, reclaimable after PENDING_TIMEOUT_MINUTES.
-// Returns false only when no refresh could be started (caller refreshes
-// inline instead).
-async function startBackgroundRefresh(profileId, year) {
+// Returns false when no refresh could be started (for a stale bundle the
+// caller refreshes inline instead). `live` refreshes count against the
+// hourly cap; the lock is taken first so a running one isn't counted twice.
+async function startBackgroundRefresh(
+  profileId,
+  year,
+  { live = false, allowBrowser = true } = {},
+) {
   const functionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
   if (!lambdaClient || !functionName) return false;
   const key = { profileId, year };
@@ -146,19 +218,8 @@ async function startBackgroundRefresh(profileId, year) {
     console.error("Could not claim refresh lock:", e.message);
     return false;
   }
-  try {
-    await lambdaClient.send(
-      new InvokeCommand({
-        FunctionName: functionName,
-        InvocationType: "Event",
-        Payload: JSON.stringify({ action: "refresh", profileId }),
-      }),
-    );
-    console.log("Background refresh started");
-    return true;
-  } catch (e) {
-    console.error("Could not start background refresh:", e.message);
-    await dynamoDocClient
+  const releaseLock = () =>
+    dynamoDocClient
       .send(
         new UpdateCommand({
           TableName: DYNAMODB_TABLE,
@@ -167,6 +228,23 @@ async function startBackgroundRefresh(profileId, year) {
         }),
       )
       .catch(() => {});
+  if (live && !(await takeLiveBudget())) {
+    await releaseLock();
+    return false;
+  }
+  try {
+    await lambdaClient.send(
+      new InvokeCommand({
+        FunctionName: functionName,
+        InvocationType: "Event",
+        Payload: JSON.stringify({ action: "refresh", profileId, allowBrowser }),
+      }),
+    );
+    console.log("Background refresh started");
+    return true;
+  } catch (e) {
+    console.error("Could not start background refresh:", e.message);
+    await releaseLock();
     return false;
   }
 }
@@ -454,6 +532,7 @@ const mainHandler = async (event) => {
         process.env.UTR_EMAIL,
         process.env.UTR_PASSWORD,
         BUNDLE_YEAR,
+        { allowBrowser: event.allowBrowser !== false },
       );
       console.log("=== Background refresh completed ===");
       return { statusCode: 200, body: JSON.stringify({ success: true }) };
@@ -545,7 +624,11 @@ const mainHandler = async (event) => {
       return await handleSearch(body.search);
     }
 
-    const { profileId } = body;
+    // `live`: the viewer wants current data (see LIVE_REFRESH_MINUTES).
+    // `since`: scrapedAt of the bundle the page already has; if that's still
+    // the latest, the reply leaves the data out so polling stays small.
+    const { profileId, since } = body;
+    const live = body.live === true;
 
     // All data lives in the canonical bundle slot
     const year = BUNDLE_YEAR;
@@ -623,32 +706,45 @@ const mainHandler = async (event) => {
           item.status === "completed" || item.status === "pending"
             ? unpackBundle(item)
             : null;
+        const bundleResponse = (fields) =>
+          corsResponse(200, {
+            success: true,
+            ...fields,
+            ...(since && since === cachedData.scrapedAt
+              ? { unchanged: true }
+              : { data: cachedData }),
+          });
         if (item.status === "completed" && cachedData) {
           if (ageDays < MAX_DATA_AGE_DAYS) {
-            console.log("Bundle is fresh, returning immediately");
-            return corsResponse(200, {
-              success: true,
+            const ageMs = Date.now() - lastUpdated;
+            let refreshing = isRefreshRunning(item);
+            if (
+              !refreshing &&
+              live &&
+              ageMs >= LIVE_REFRESH_MINUTES * 60 * 1000 &&
+              !inRetryBackoff(item)
+            ) {
+              refreshing = await startLiveRefresh(profileId, year, ageMs);
+            }
+            console.log(`Returning cached bundle (refreshing: ${refreshing})`);
+            return bundleResponse({
+              refreshing,
               message: "Data retrieved from cache",
-              data: cachedData,
             });
           }
           if (inRetryBackoff(item)) {
             console.log("Bundle is stale but a refresh failed recently");
-            return corsResponse(200, {
-              success: true,
+            return bundleResponse({
               stale: true,
               message:
                 "Refresh failed recently; showing previously cached data.",
-              data: cachedData,
             });
           }
           // Stale-while-revalidate: serve the old bundle now, refresh behind it.
           if (await startBackgroundRefresh(profileId, year)) {
-            return corsResponse(200, {
-              success: true,
+            return bundleResponse({
               refreshing: true,
               message: "Showing cached data; a refresh is running.",
-              data: cachedData,
             });
           }
           console.log("Bundle is stale - refreshing inline");
@@ -658,11 +754,9 @@ const mainHandler = async (event) => {
           const ageMinutes = (Date.now() - lastUpdated) / (60 * 1000);
           if (ageMinutes < PENDING_TIMEOUT_MINUTES && cachedData) {
             // An inline refresh of an existing bundle is running.
-            return corsResponse(200, {
-              success: true,
+            return bundleResponse({
               refreshing: true,
               message: "Showing cached data; a refresh is running.",
-              data: cachedData,
             });
           }
           if (ageMinutes < PENDING_TIMEOUT_MINUTES) {
@@ -854,7 +948,14 @@ const mainHandler = async (event) => {
 };
 
 // Extract scraping logic into separate function for async execution
-async function performScrapeAndUpload(profileId, utrEmail, utrPassword, year) {
+// allowBrowser: false limits it to the HTTP scraper — no page loads, no login.
+async function performScrapeAndUpload(
+  profileId,
+  utrEmail,
+  utrPassword,
+  year,
+  { allowBrowser = true } = {},
+) {
   // Create temp directories
   const workDir = path.join(
     TMP_DIR,
@@ -963,11 +1064,14 @@ async function performScrapeAndUpload(profileId, utrEmail, utrPassword, year) {
           scraped = true;
         } catch (httpError) {
           console.error(
-            `HTTP scraper failed (exit ${httpError.code}); falling back to the browser scraper.`,
+            `HTTP scraper failed (exit ${httpError.code})${allowBrowser ? "; falling back to the browser scraper" : ""}.`,
             (httpError.stdout || "").slice(-1500),
             (httpError.stderr || "").slice(-1500),
           );
         }
+      }
+      if (!scraped && !allowBrowser) {
+        throw new Error("Live refresh failed over HTTP; not using the browser scraper");
       }
       if (!scraped) {
         try {
