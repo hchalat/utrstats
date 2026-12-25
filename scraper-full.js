@@ -13,7 +13,9 @@ const {
 const { parseApiResults, mergeMatches } = require("./lib/api-parser");
 const {
   readPreviousBundle,
+  mergeablePreviousBundle,
   loadPreviousBundle,
+  fullWalkDate,
 } = require("./lib/previous-bundle");
 
 // Use @sparticuz/chromium for Lambda (actively maintained, includes all dependencies)
@@ -1283,14 +1285,19 @@ async function scrapeUTR(profileId) {
         let parsed = parseApiResults(apiData.results, profileId);
         const fetchedCount =
           parsed.singlesMatches.length + parsed.doublesMatches.length;
-        if (previous) {
+        // A full walk that missed some years keeps the previous bundle's
+        // matches. (The v1 fallback is a single call, so never partial.)
+        const complete = apiData.results._complete !== false;
+        if (!complete) console.log("⚠️  Some years couldn't be read; the full walk will be repeated in a day");
+        const base = previous || (complete ? null : mergeablePreviousBundle());
+        if (base) {
           parsed = {
             singlesMatches: mergeMatches(
-              previous.singles?.matches,
+              base.singles?.matches,
               parsed.singlesMatches,
             ),
             doublesMatches: mergeMatches(
-              previous.doubles?.matches,
+              base.doubles?.matches,
               parsed.doublesMatches,
             ),
           };
@@ -1301,7 +1308,7 @@ async function scrapeUTR(profileId) {
           results.dataSource = "api";
           results.resultsFullAt = previous
             ? previous.resultsFullAt
-            : results.scrapedAt;
+            : fullWalkDate(results.scrapedAt, complete);
           apiMatchesLoaded = true;
           console.log(
             `✅ API results: ${parsed.singlesMatches.length} singles, ` +
@@ -1970,19 +1977,24 @@ async function fetchApiData(page, profileId, { incremental = false } = {}) {
         credentials: "include",
         headers: { accept: "application/json" },
       });
-      if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+      if (!r.ok) {
+        throw Object.assign(new Error(`HTTP ${r.status} for ${url}`), { status: r.status });
+      }
       return r.json();
     };
     // UTR's web app moved to v4 (Nov 2026; v1 now 404s). v4 returns one
     // year per call (default: the last 12 months), keyed by type=s|d and
     // year=YYYY|last, so walk back year by year and merge the events —
     // parseApiResults dedupes by result id. Calls are sequential with a
-    // human-ish pause between them to keep the load on UTR gentle.
+    // human-ish pause between them to keep the load on UTR gentle. A year
+    // that can't be read (after one retry) is not an empty year: `_complete`
+    // is false so the caller keeps what it had and walks again soon.
     let results;
     try {
       let calls = 0;
       let okCalls = 0;
-      const v4 = async (q) => {
+      let complete = true;
+      const v4 = async (q, retry = true) => {
         if (calls++) {
           await new Promise((r) => setTimeout(r, 500 + Math.random() * 500));
         }
@@ -1993,7 +2005,7 @@ async function fetchApiData(page, profileId, { incremental = false } = {}) {
           okCalls++;
           return body;
         } catch (e) {
-          return null;
+          return retry && !(e.status < 500) ? v4(q, false) : null;
         }
       };
       const events = [];
@@ -2001,15 +2013,23 @@ async function fetchApiData(page, profileId, { incremental = false } = {}) {
       const add = (body, label) => {
         const n = (body?.events || []).length;
         if (n) events.push(...body.events);
-        counts.push(`${label}:${n}`);
+        counts.push(`${label}:${body ? n : "failed"}`);
         return n;
       };
       for (const type of ["s", "d"]) {
         add(await v4(`type=${type}&year=last`), `${type}/last`);
         if (incremental) continue;
         let emptyStreak = 0;
-        for (let y = new Date().getFullYear(); y >= 2005 && emptyStreak < 3; y--) {
-          const n = add(await v4(`type=${type}&year=${y}`), `${type}/${y}`);
+        let failStreak = 0;
+        for (let y = new Date().getFullYear(); y >= 2005 && emptyStreak < 3 && failStreak < 3; y--) {
+          const body = await v4(`type=${type}&year=${y}`);
+          const n = add(body, `${type}/${y}`);
+          if (!body) {
+            complete = false;
+            failStreak++;
+            continue;
+          }
+          failStreak = 0;
           emptyStreak = n ? 0 : emptyStreak + 1;
         }
       }
@@ -2018,7 +2038,7 @@ async function fetchApiData(page, profileId, { incremental = false } = {}) {
       if (okCalls === 0 || (!incremental && events.length === 0)) {
         throw new Error("v4 returned no events");
       }
-      results = { events, _v4Counts: counts.join(" ") };
+      results = { events, _v4Counts: counts.join(" "), _complete: complete };
     } catch (e) {
       results = await get(`https://api.utrsports.net/v1/player/${id}/results`);
     }

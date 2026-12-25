@@ -628,7 +628,8 @@
     function statsFor(windowSpec) {
         const { matches } = disciplineData();
         const filtered = UTRStats.filterMatches(matches, windowSpec, refNow());
-        return UTRStats.generateStats(filtered, state.discipline, state.bundle?.player?.name || "", statsOpts(state.bundle));
+        return UTRStats.generateStats(filtered, state.discipline, state.bundle?.player?.name || "",
+            { ...statsOpts(state.bundle), career: matches });
     }
 
     // Footnote for rating-based stats: how many matches could be compared
@@ -668,6 +669,12 @@
 
     function pctOf(w, l) {
         return w + l > 0 ? Math.round((w / (w + l)) * 100) : null;
+    }
+
+    // "58%", or a dash when there's nothing to average.
+    function pctText(w, l) {
+        const p = pctOf(w, l);
+        return p == null ? "—" : `${p}%`;
     }
 
     function signed(n) {
@@ -739,7 +746,7 @@
                 <div style="padding-bottom:0.7rem">${state.window === "all" ? "" : deltaChip(pctOf(w, l), pctOf(baseW, baseL), "all-time")}</div>
             </div>`;
 
-        const winPctChip = state.window === "all" ? "" : deltaChip(s.record.winPct, base.record.winPct, "all-time");
+        const winPctChip = state.window === "all" ? "" : deltaChip(pctOf(s.record.wins, s.record.losses), pctOf(base.record.wins, base.record.losses), "all-time");
 
         container.innerHTML = `
             <div class="form-strip">
@@ -760,7 +767,7 @@
                 </div>
                 <div class="hero-divider"></div>
                 <div class="hero-stat">
-                    <div class="hero-number" style="color:var(--ball-yellow)">${s.record.winPct}%</div>
+                    <div class="hero-number" style="color:var(--ball-yellow)">${pctText(s.record.wins, s.record.losses)}</div>
                     <div class="hero-label">Win Rate</div>
                     ${winPctChip}
                 </div>
@@ -780,7 +787,7 @@
                 <div class="stats-grid">
                     <div class="stat-card"><div class="stat-label">vs Higher Rated</div><div class="stat-value">${wl(s.vsHigherRated.wins, s.vsHigherRated.losses)}</div>${ratingNote(s)}</div>
                     <div class="stat-card"><div class="stat-label">vs Lower Rated</div><div class="stat-value">${wl(s.vsLowerRated.wins, s.vsLowerRated.losses)}</div>${ratingNote(s)}</div>
-                    <div class="stat-card"><div class="stat-label">🎯 Tiebreaks (7-6)</div><div class="stat-value">${wl(s.tiebreaks.won, s.tiebreaks.lost)}</div>${pointsDetail(s.tiebreakPoints)}</div>
+                    <div class="stat-card"><div class="stat-label">🎯 Tiebreaks</div><div class="stat-value">${wl(s.tiebreaks.won, s.tiebreaks.lost)}</div>${pointsDetail(s.tiebreakPoints)}</div>
                     <div class="stat-card"><div class="stat-label">⚡ Super Tiebreaks</div><div class="stat-value">${wl(s.superTiebreaks.won, s.superTiebreaks.lost)}</div>${pointsDetail(s.superTiebreakPoints)}</div>
                     <div class="stat-card"><div class="stat-label">💪 After Winning 1st Set</div><div class="stat-value">${wl(s.firstSet.afterWinning.wins, s.firstSet.afterWinning.losses)}</div></div>
                     <div class="stat-card"><div class="stat-label">🔄 After Losing 1st Set</div><div class="stat-value">${wl(s.firstSet.afterLosing.wins, s.firstSet.afterLosing.losses)}</div></div>
@@ -873,7 +880,7 @@
 
         // Monthly activity, last 12 months
         const allStats = UTRStats.generateStats(matches, state.discipline, player, statsOpts(state.bundle));
-        const months = allStats.monthlyBreakdown.slice(-12);
+        const months = UTRStats.recentMonths(allStats.monthlyBreakdown, refNow(), 12);
         const maxTotal = Math.max(1, ...months.map((m) => m.total));
 
         container.innerHTML = `
@@ -903,7 +910,7 @@
                                 <td class="year-cell">${se.year}</td>
                                 <td>${se.matches}</td>
                                 <td>${wl(se.wins, se.losses)}</td>
-                                <td>${se.winPct}%</td>
+                                <td>${pctText(se.wins, se.losses)}</td>
                                 <td>${se.peakUtr ? se.peakUtr.rating.toFixed(2) : "—"}</td>
                                 <td>${se.endUtr != null ? se.endUtr.toFixed(2) : "—"}</td>
                                 <td style="color:${se.utrChange > 0 ? "var(--win)" : se.utrChange < 0 ? "var(--loss)" : "var(--text-secondary)"}">${se.utrChange != null ? (se.utrChange > 0 ? "+" : "") + se.utrChange.toFixed(2) : "—"}</td>
@@ -916,7 +923,7 @@
             <div class="stats-section">
                 <div class="section-title">Monthly Activity (last 12 months)</div>
                 <div class="chart-card">
-                    ${months.length === 0 ? '<div class="no-data">No matches yet</div>' : months.map((m) => `
+                    ${months.every((m) => !m.total) ? '<div class="no-data">No matches in the last 12 months</div>' : months.map((m) => `
                         <div class="month-bar-row">
                             <div class="month-bar-label">${m.month} ${String(m.year).slice(2)}</div>
                             <div class="month-bar-track">
@@ -1078,13 +1085,13 @@
                 <div class="hero-divider"></div>
                 <div class="hero-stat"><div class="hero-number" style="color:var(--loss)">${s.record.losses}</div><div class="hero-label">Losses</div></div>
                 <div class="hero-divider"></div>
-                <div class="hero-stat"><div class="hero-number" style="color:var(--ball-yellow)">${s.record.winPct}%</div><div class="hero-label">Win Rate</div></div>
+                <div class="hero-stat"><div class="hero-number" style="color:var(--ball-yellow)">${pctText(s.record.wins, s.record.losses)}</div><div class="hero-label">Win Rate</div></div>
             </div>
 
             ${ps ? `
             <div class="yoy-row">
-                <div class="yoy-item"><div class="yoy-label">Win rate</div>${deltaChip(s.record.winPct, ps.record.winPct, prevYear)}</div>
-                <div class="yoy-item"><div class="yoy-label">Games won</div>${deltaChip(s.gamesRecord.winPct, ps.gamesRecord.winPct, prevYear)}</div>
+                <div class="yoy-item"><div class="yoy-label">Win rate</div>${deltaChip(pctOf(s.record.wins, s.record.losses), pctOf(ps.record.wins, ps.record.losses), prevYear)}</div>
+                <div class="yoy-item"><div class="yoy-label">Games won</div>${deltaChip(pctOf(s.gamesRecord.won, s.gamesRecord.lost), pctOf(ps.gamesRecord.won, ps.gamesRecord.lost), prevYear)}</div>
                 <div class="yoy-item"><div class="yoy-label">Matches</div><span class="delta-chip">${s.matchesPlayed} · ${ps.matchesPlayed} in ${prevYear}</span></div>
                 ${r.change != null && pr.change != null ? `<div class="yoy-item"><div class="yoy-label">UTR change</div><span class="delta-chip ${r.change > pr.change ? "up" : r.change < pr.change ? "down" : ""}">${signed(r.change)} · ${signed(pr.change)} in ${prevYear}</span></div>` : ""}
             </div>` : ""}
@@ -1127,7 +1134,7 @@
                 <div class="stats-grid">
                     <div class="stat-card"><div class="stat-label">vs Higher Rated</div><div class="stat-value">${wl(s.vsHigherRated.wins, s.vsHigherRated.losses)}</div>${ratingNote(s)}</div>
                     <div class="stat-card"><div class="stat-label">vs Lower Rated</div><div class="stat-value">${wl(s.vsLowerRated.wins, s.vsLowerRated.losses)}</div>${ratingNote(s)}</div>
-                    <div class="stat-card"><div class="stat-label">🎯 Tiebreaks (7-6)</div><div class="stat-value">${wl(s.tiebreaks.won, s.tiebreaks.lost)}</div>${pointsDetail(s.tiebreakPoints)}</div>
+                    <div class="stat-card"><div class="stat-label">🎯 Tiebreaks</div><div class="stat-value">${wl(s.tiebreaks.won, s.tiebreaks.lost)}</div>${pointsDetail(s.tiebreakPoints)}</div>
                     <div class="stat-card"><div class="stat-label">⚡ Super Tiebreaks</div><div class="stat-value">${wl(s.superTiebreaks.won, s.superTiebreaks.lost)}</div>${pointsDetail(s.superTiebreakPoints)}</div>
                     <div class="stat-card"><div class="stat-label">📊 Sets Record</div><div class="stat-value">${wl(s.setsRecord.won, s.setsRecord.lost)}</div></div>
                     <div class="stat-card"><div class="stat-label">🏁 Deciding Sets</div><div class="stat-value">${wl(s.decidingSets.won, s.decidingSets.lost)}</div></div>

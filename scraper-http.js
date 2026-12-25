@@ -16,7 +16,9 @@ const { parseApiResults, mergeMatches } = require("./lib/api-parser");
 const { attachRatingDeltas } = require("./lib/match-parser");
 const {
   readPreviousBundle,
+  mergeablePreviousBundle,
   loadPreviousBundle,
+  fullWalkDate,
 } = require("./lib/previous-bundle");
 const {
   UtrAuthError,
@@ -95,15 +97,20 @@ async function main() {
   console.log(`   v4 events per call: ${payload._v4Counts}`);
   let parsed = parseApiResults(payload, PROFILE_ID);
   const fetchedCount = parsed.singlesMatches.length + parsed.doublesMatches.length;
-  if (previous) {
+  // A full walk that missed some years keeps the previous bundle's matches.
+  if (!payload._complete) console.log("⚠️  Some years couldn't be read; the full walk will be repeated in a day");
+  const base = previous || (payload._complete ? null : mergeablePreviousBundle());
+  if (base) {
     parsed = {
-      singlesMatches: mergeMatches(previous.singles?.matches, parsed.singlesMatches),
-      doublesMatches: mergeMatches(previous.doubles?.matches, parsed.doublesMatches),
+      singlesMatches: mergeMatches(base.singles?.matches, parsed.singlesMatches),
+      doublesMatches: mergeMatches(base.doubles?.matches, parsed.doublesMatches),
     };
   }
   results.singlesMatches = parsed.singlesMatches;
   results.doublesMatches = parsed.doublesMatches;
-  results.resultsFullAt = previous ? previous.resultsFullAt : results.scrapedAt;
+  results.resultsFullAt = previous
+    ? previous.resultsFullAt
+    : fullWalkDate(results.scrapedAt, payload._complete);
   console.log(
     `✅ API results: ${results.singlesMatches.length} singles, ${results.doublesMatches.length} doubles ` +
       (previous ? `(${fetchedCount} fetched from the last 12 months, merged)` : "(full career)"),
